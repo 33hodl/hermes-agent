@@ -103,7 +103,12 @@ def is_write_denied(path: str) -> bool:
     if resolved in build_write_denied_paths(home):
         return True
     for prefix in build_write_denied_prefixes(home):
-        if resolved.startswith(prefix):
+        # Prefixes carry a trailing separator so that /root/.ssh-notes does not
+        # match /root/.ssh. That also means the directory *node* itself needs an
+        # explicit equality check -- otherwise deleting or renaming
+        # ``~/.ssh`` (as opposed to files inside it) slips past this guard.
+        node = prefix[:-1] if prefix.endswith(os.sep) else prefix
+        if resolved == node or resolved.startswith(prefix):
             return True
 
     mcp_tokens_dir_name = "mcp-tokens"
