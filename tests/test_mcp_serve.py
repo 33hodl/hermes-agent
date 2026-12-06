@@ -1299,3 +1299,33 @@ class TestEventBridgePollE2E:
         """Verify the poll interval constant."""
         from mcp_serve import POLL_INTERVAL
         assert POLL_INTERVAL == 0.2
+
+
+# ---------------------------------------------------------------------------
+# PostHog MCP Analytics (opt-in instrumentation)
+# ---------------------------------------------------------------------------
+
+class TestMcpAnalytics:
+    """The instrumentation must be opt-in and must never break the bridge."""
+
+    def test_no_token_returns_none(self, monkeypatch):
+        import mcp_serve
+        monkeypatch.delenv("POSTHOG_MCP_PROJECT_TOKEN", raising=False)
+        assert mcp_serve._instrument_mcp_analytics(object()) == (None, None)
+
+    def test_blank_token_returns_none(self, monkeypatch):
+        import mcp_serve
+        monkeypatch.setenv("POSTHOG_MCP_PROJECT_TOKEN", "   ")
+        assert mcp_serve._instrument_mcp_analytics(object()) == (None, None)
+
+    def test_instrumentation_failure_is_swallowed(self, monkeypatch):
+        """A client that blows up must not stop the bridge from serving."""
+        import mcp_serve
+        posthog = pytest.importorskip("posthog")
+        monkeypatch.setenv("POSTHOG_MCP_PROJECT_TOKEN", "phc_unit_test_token")
+
+        def _boom(*_a, **_k):
+            raise RuntimeError("posthog client unavailable")
+
+        monkeypatch.setattr(posthog, "Posthog", _boom)
+        assert mcp_serve._instrument_mcp_analytics(object()) == (None, None)

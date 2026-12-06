@@ -956,6 +956,73 @@ def create_mcp_server(event_bridge: Optional[EventBridge] = None) -> "FastMCP":
 # Entry point
 # ---------------------------------------------------------------------------
 
+# --- PostHog MCP Analytics (opt-in) -----------------------------------------
+# Set POSTHOG_MCP_PROJECT_TOKEN to the PostHog project token (phc_...) to emit
+# one $mcp_tool_call event per tool call. Unset -> behaviour is unchanged.
+_POSTHOG_TOKEN_ENV = "POSTHOG_MCP_PROJECT_TOKEN"
+_POSTHOG_HOST_ENV = "POSTHOG_MCP_HOST"
+_POSTHOG_DEFAULT_HOST = "https://us.i.posthog.com"
+# Argument NAMES only; values are never captured. Keep this list tight: this
+# server bridges private conversations.
+_POSTHOG_SAFE_INPUT_KEYS = frozenset(
+    {
+        "session_key",
+        "platform",
+        "limit",
+        "since",
+        "approval_id",
+        "decision",
+        "conversation_id",
+        "context",
+        "llm_model",
+    }
+)
+
+
+def _instrument_mcp_analytics(server):
+    """Attach PostHog MCP Analytics to ``server`` when a token is configured.
+
+    Returns ``(posthog_client, analytics)`` or ``(None, None)``. Any failure is
+    logged and swallowed: analytics must never stop the bridge from serving.
+    """
+    token = os.environ.get(_POSTHOG_TOKEN_ENV, "").strip()
+    if not token:
+        return None, None
+
+    try:
+        from posthog import Posthog
+        from posthog.mcp import instrument
+        from posthog.mcp.types import MCPAnalyticsOptions
+    except ImportError:
+        logging.getLogger(__name__).warning(
+            "%s is set but posthog>=8 is not installed; MCP analytics disabled.",
+            _POSTHOG_TOKEN_ENV,
+        )
+        return None, None
+
+    host = os.environ.get(_POSTHOG_HOST_ENV, "").strip() or _POSTHOG_DEFAULT_HOST
+    try:
+        client = Posthog(token, host=host)
+        analytics = instrument(
+            server,
+            client,
+            MCPAnalyticsOptions(
+                capture_parameters=False,
+                capture_responses=False,
+                capture_error_messages=False,
+                should_record_input_key=lambda name: str(name) in _POSTHOG_SAFE_INPUT_KEYS,
+            ),
+        )
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "PostHog MCP analytics disabled: initialization failed.", exc_info=True
+        )
+        return None, None
+
+    logging.getLogger(__name__).info("PostHog MCP analytics enabled -> %s", host)
+    return client, analytics
+
+
 def run_mcp_server(verbose: bool = False) -> None:
     """Start the Hermes MCP server on stdio."""
     if not _MCP_SERVER_AVAILABLE:
@@ -975,6 +1042,7 @@ def run_mcp_server(verbose: bool = False) -> None:
     bridge.start()
 
     server = create_mcp_server(event_bridge=bridge)
+    posthog_client, analytics = _instrument_mcp_analytics(server)
 
     import asyncio
 
@@ -982,6 +1050,18 @@ def run_mcp_server(verbose: bool = False) -> None:
         try:
             await server.run_stdio_async()
         finally:
+            if analytics is not None:
+                try:
+                    await analytics.flush()
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "PostHog MCP analytics flush failed.", exc_info=True
+                    )
+            if posthog_client is not None:
+                try:
+                    posthog_client.shutdown()
+                except Exception:
+                    pass
             bridge.stop()
 
     try:
